@@ -1,0 +1,78 @@
+name: Build BRICKSBOX Debug APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "app/src/main/**"
+      - "build_bricksbox.py"
+      - ".github/workflows/bricksbox-apk.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Build no-Gradle APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="$ANDROID_HOME"
+          PLATFORM_JAR="$(ls -d "$SDK/platforms/android-"*/android.jar | sort -V | tail -n1)"
+          BUILD_TOOLS="$(ls -d "$SDK/build-tools/"* | sort -V | tail -n1)"
+          AAPT2="$BUILD_TOOLS/aapt2"
+          D8="$BUILD_TOOLS/lib/d8.jar"
+          APKSIGNER="$BUILD_TOOLS/lib/apksigner.jar"
+
+          SRC="app/src/main"
+          OUT="build"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/flat" "$OUT/gen" "$OUT/classes" "$OUT/dex"
+
+          "$AAPT2" compile --dir "$SRC/res" -o "$OUT/flat"
+          flat_args=()
+          for f in "$OUT/flat/"*.flat; do
+            [ -e "$f" ] && flat_args+=("$f")
+          done
+
+          "$AAPT2" link \
+            -o "$OUT/resources.apk" \
+            -I "$PLATFORM_JAR" \
+            --manifest "$SRC/AndroidManifest.xml" \
+            --java "$OUT/gen" \
+            -A "$SRC/assets" \
+            "${flat_args[@]}"
+
+          mapfile -t srcs < <(find "$SRC/java" "$OUT/gen" -type f \( -name "*.kt" -o -name "*.java" \) | sort)
+          kotlinc "${srcs[@]}" -cp "$PLATFORM_JAR" -d "$OUT/classes"
+
+          mapfile -t classes < <(find "$OUT/classes" -type f -name "*.class" | sort)
+          java -cp "$D8" com.android.tools.r8.D8 \
+            --output "$OUT/dex" \
+            --lib "$PLATFORM_JAR" \
+            "${classes[@]}"
+
+          cp "$OUT/resources.apk" "$OUT/unsigned.apk"
+          (cd "$OUT/dex" && zip -q "$OUT/unsigned.apk" classes.dex)
+
+          keytool -genkeypair -v -keystore "$OUT/debug.keystore" \
+            -storepass android -alias androiddebugkey -keypass android \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US" >/dev/null
+
+          java -jar "$APKSIGNER" sign --ks "$OUT/debug.keystore" \
+            --ks-pass pass:android --out "$OUT/BRICKSBOX-debug.apk" "$OUT/unsigned.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BRICKSBOX-debug-apk
+          path: build/BRICKSBOX-debug.apk
